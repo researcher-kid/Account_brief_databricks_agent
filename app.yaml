@@ -1,0 +1,35 @@
+# Used only when the app is created/deployed from the Databricks UI instead of the bundle.
+# Prefer databricks.yml. Fill the <PLACEHOLDERS>; resource keys must match the app's resources.
+command: ["uv", "run", "start-app"]
+
+env:
+  - name: MLFLOW_TRACKING_URI
+    value: "databricks"
+  - name: MLFLOW_REGISTRY_URI
+    value: "databricks-uc"
+  - name: API_PROXY
+    value: "http://localhost:8000/invocations"
+  - name: CHAT_APP_PORT
+    value: "3000"
+  - name: CHAT_PROXY_TIMEOUT_SECONDS
+    value: "300"
+  - name: MLFLOW_EXPERIMENT_ID
+    valueFrom: "experiment"
+  - name: DATABRICKS_WAREHOUSE_ID
+    valueFrom: "sql-warehouse"
+  - name: FOUNDRY_BASE_URL
+    value: "https://cze-v-i-mdsales-d-aif-02-app.services.ai.azure.com/openai/v1/"
+  - name: FOUNDRY_MODEL
+    value: "nvidia--nvidia-nemotron-35-super-vl-120b-a12b-nvfp4"
+  - name: FOUNDRY_API_MODE
+    value: "chat_completions"
+  - name: AZURE_TENANT_ID
+    value: "<TENANT_ID>"
+  - name: AZURE_CLIENT_ID
+    value: "<SP_APP_CLIENT_ID>"
+  - name: AZURE_CLIENT_SECRET
+    valueFrom: "azure-client-secret"
+  - name: ACCOUNT_VIEW
+    value: "retail_ingest_stage.bronze_salesforce.v_account_brief"
+  - name: GUIDE_TABLE
+    value: "retail_ingest_stage.bronze_salesforce.coach_corpus"

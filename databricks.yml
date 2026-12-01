@@ -1,0 +1,90 @@
+bundle:
+  name: client_acc_brief_agent
+
+# Values marked <...> must be filled before deploying. See CLIENT_DEPLOY.md.
+resources:
+  apps:
+    client_acc_brief_agent:
+      name: "agent-account-brief-app"
+      description: "Nuclear PPA Account Brief agent"
+      source_code_path: ./
+      config:
+        command: ["uv", "run", "start-app"]
+        env:
+          - name: MLFLOW_TRACKING_URI
+            value: "databricks"
+          - name: MLFLOW_REGISTRY_URI
+            value: "databricks-uc"
+          - name: API_PROXY
+            value: "http://localhost:8000/invocations"
+          - name: CHAT_APP_PORT
+            value: "3000"
+          - name: CHAT_PROXY_TIMEOUT_SECONDS
+            value: "300"
+          - name: MLFLOW_EXPERIMENT_ID
+            value_from: "experiment"
+          - name: DATABRICKS_WAREHOUSE_ID
+            value_from: "sql-warehouse"
+
+          # --- Model in Microsoft Foundry (project "modernsales", different resource group) ---
+          - name: FOUNDRY_BASE_URL
+            value: "https://cze-v-i-mdsales-d-aif-02-app.services.ai.azure.com/openai/v1/"
+          # Deployment name from Foundry > Models > Details > Deployment info > Name.
+          - name: FOUNDRY_MODEL
+            value: "nvidia--nvidia-nemotron-35-super-vl-120b-a12b-nvfp4"
+          # This managed-compute model exposes /chat/completions only (no Responses API).
+          - name: FOUNDRY_API_MODE
+            value: "chat_completions"
+
+          # --- Authentication: API key auth is DISABLED on this Foundry project, so the app
+          # uses a Microsoft Entra ID service principal (needs "Cognitive Services OpenAI User"
+          # or "Azure AI User" on the Foundry resource). ---
+          - name: AZURE_TENANT_ID
+            value: "<TENANT_ID>"
+          - name: AZURE_CLIENT_ID
+            value: "<SP_APP_CLIENT_ID>"
+          - name: AZURE_CLIENT_SECRET
+            value_from: "azure-client-secret"
+
+          # --- Data (Unity Catalog) ---
+          - name: ACCOUNT_VIEW
+            value: "retail_ingest_stage.bronze_salesforce.v_account_brief"
+          - name: GUIDE_TABLE
+            value: "retail_ingest_stage.bronze_salesforce.coach_corpus"
+
+      resources:
+        - name: 'experiment'
+          experiment:
+            experiment_id: "1882932502270286"
+            permission: 'CAN_EDIT'
+
+        # SQL warehouse the agent uses to read the account view and training guide.
+        # The app's service principal also needs Unity Catalog grants (see CLIENT_DEPLOY.md).
+        - name: 'sql-warehouse'
+          sql_warehouse:
+            id: 'e2b88ac184419e17'
+            permission: 'CAN_USE'
+
+        # Entra service principal client secret, kept in a Databricks secret scope.
+        - name: 'azure-client-secret'
+          secret:
+            scope: '<SECRET_SCOPE>'
+            key: 'azure-client-secret'
+            permission: 'READ'
+
+targets:
+  dev:
+    mode: development
+    default: true
+    workspace:
+      host: https://adb-7405618529661339.19.azuredatabricks.net
+
+  prod:
+    mode: production
+    workspace:
+      host: https://adb-7405618529661339.19.azuredatabricks.net
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}
+    resources:
+      apps:
+        client_acc_brief_agent:
+          name: agent-account-brief-app
