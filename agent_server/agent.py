@@ -121,7 +121,12 @@ MODEL = (
     else os.getenv("AGENT_MODEL", "databricks-claude-sonnet-5-5")
 )
 
-INSTRUCTIONS = (Path(__file__).parent / "instructions.md").read_text(encoding="utf-8")
+# Default: Nuclear PPA brief (Salesforce Account + Training Guide). Set USE_TRAINING_GUIDE=false for
+# the Salesforce-only brief (instructions_salesforce.md).
+USE_TRAINING_GUIDE = os.getenv("USE_TRAINING_GUIDE", "true").strip().lower() in ("1", "true", "yes")
+INSTRUCTIONS = (
+    Path(__file__).parent / ("instructions.md" if USE_TRAINING_GUIDE else "instructions_salesforce.md")
+).read_text(encoding="utf-8")
 
 
 def _tool_error(name: str, exc: Exception) -> str:
@@ -230,7 +235,8 @@ def create_agent(mcp_servers: list[McpServer] | None = None) -> Agent:
         name="Account Brief",
         instructions=INSTRUCTIONS,
         model=MODEL,
-        tools=[get_current_date, search_accounts, get_account_record, get_training_guide],
+        tools=[get_current_date, search_accounts, get_account_record]
+        + ([get_training_guide] if USE_TRAINING_GUIDE else []),
         mcp_servers=mcp_servers or [],
     )
 

@@ -10,6 +10,7 @@ SELECT on the tables; no other code in this module changes.
 import os
 import re
 import time
+from pathlib import Path
 from functools import lru_cache
 from typing import Any
 
@@ -116,10 +117,45 @@ def _guide_order(row: dict[str, Any]) -> int:
     return int(match.group(1)) if match else 0
 
 
+# Guide source: "file" (default, agent_server/training_guide.md) or "table" (GUIDE_TABLE in Unity Catalog).
+GUIDE_SOURCE = os.getenv("GUIDE_SOURCE", "file").strip().lower()
+GUIDE_FILE = Path(os.getenv("GUIDE_FILE", str(Path(__file__).parent / "training_guide.md")))
+_PREPARED = re.compile(r"^Prepared:\s*(\w+)\s+(\d{1,2}),\s*(\d{4})", re.M)
+_MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august",
+           "september", "october", "november", "december"]
+
+
+def _guide_from_file() -> dict[str, Any]:
+    """Parse the markdown guide: first '# ' line is the title, each '## ' heading is a section."""
+    text = GUIDE_FILE.read_text(encoding="utf-8")
+    title = next((l[2:].strip() for l in text.splitlines() if l.startswith("# ")), "Training Guide")
+    updated = None
+    if m := _PREPARED.search(text):
+        month = m.group(1).lower()
+        if month in _MONTHS:
+            updated = f"{m.group(3)}-{_MONTHS.index(month) + 1:02d}-{int(m.group(2)):02d}"
+    head, *parts = re.split(r"^## ", text, flags=re.M)
+    sections = []
+    for part in parts:
+        heading, _, body = part.partition(chr(10))
+        sections.append({"section": heading.strip(), "text": body.strip()})
+    return {
+        "document": title,
+        "version": "Not stated in the guide",
+        "status": None,
+        "updated": updated,
+        "sections": [{"section": "Overview", "text": head.split(chr(10), 1)[-1].strip()}] + sections,
+    }
+
+
 def get_training_guide() -> dict[str, Any]:
     global _guide_cache
     if _guide_cache and time.monotonic() - _guide_cache[0] < _GUIDE_TTL_S:
         return _guide_cache[1]
+    if GUIDE_SOURCE != "table":
+        guide = _guide_from_file()
+        _guide_cache = (time.monotonic(), guide)
+        return guide
     rows = run_query(
         f"SELECT id, title, section, version, status, updated_at, content FROM {GUIDE_TABLE}"
     )

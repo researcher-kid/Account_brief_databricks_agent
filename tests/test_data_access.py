@@ -46,6 +46,16 @@ def test_guide_sections_sorted_numerically(monkeypatch):
     ]
     monkeypatch.setattr(data_access, "run_query", lambda *a, **k: rows)
     monkeypatch.setattr(data_access, "_guide_cache", None)
+    monkeypatch.setattr(data_access, "GUIDE_SOURCE", "table")
     guide = data_access.get_training_guide()
     assert [s["section"] for s in guide["sections"]] == ["s1", "s2", "s10"]
     assert guide["updated"] == "2026-07-06"
+
+
+def test_guide_loads_from_file(monkeypatch):
+    monkeypatch.setattr(data_access, "_guide_cache", None)
+    monkeypatch.setattr(data_access, "GUIDE_SOURCE", "file")
+    guide = data_access.get_training_guide()
+    assert guide["updated"] == "2026-07-06"
+    assert "Nuclear PPA" in guide["document"]
+    assert len(guide["sections"]) > 10
