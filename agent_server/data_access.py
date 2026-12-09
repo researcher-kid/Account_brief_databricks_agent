@@ -26,7 +26,7 @@ def _ident(env_name: str, default: str) -> str:
     return value
 
 
-ACCOUNT_VIEW = _ident("ACCOUNT_VIEW", "retail_ingest_stage.bronze_salesforce.v_account_brief")
+ACCOUNT_VIEW = _ident("ACCOUNT_VIEW", "bronze_mdsales_dev.salescoach.account_brief_test_view")
 GUIDE_TABLE = _ident("GUIDE_TABLE", "retail_ingest_stage.bronze_salesforce.coach_corpus")
 
 # "&" is stripped by tokenisation, so "Oil & Gas" and "Oil and Gas" must search alike.

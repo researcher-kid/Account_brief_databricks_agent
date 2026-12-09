@@ -38,6 +38,45 @@ logger = logging.getLogger(__name__)
 # Model provider. When FOUNDRY_BASE_URL is set the agent calls the Azure AI Foundry deployment
 # directly (API per FOUNDRY_API_MODE; credential: Entra service principal or FOUNDRY_API_KEY).
 # Otherwise it calls a Databricks serving endpoint.
+def _visible_text(content):
+    """Databricks Claude can return message content as a list of blocks, e.g.
+    [{"type": "reasoning", ...}, {"type": "text", "text": "..."}]. The Agents SDK
+    (chat_completions) requires a string, so keep only the visible text blocks.
+    Reasoning blocks are dropped (never shown to the user)."""
+    if not isinstance(content, list):
+        return content
+    return "".join(
+        p["text"]
+        for p in content
+        if isinstance(p, dict) and p.get("type") in ("text", "output_text")
+        and isinstance(p.get("text"), str)
+    )
+
+
+def _databricks_client() -> AsyncDatabricksOpenAI:
+    client = AsyncDatabricksOpenAI()
+    completions = client.chat.completions
+    original_create = completions.create
+
+    async def create(*args, **kwargs):
+        result = await original_create(*args, **kwargs)
+        if kwargs.get("stream"):
+
+            async def normalized():
+                async for chunk in result:
+                    for choice in chunk.choices:
+                        choice.delta.content = _visible_text(choice.delta.content)
+                    yield chunk
+
+            return normalized()
+        for choice in result.choices:
+            choice.message.content = _visible_text(choice.message.content)
+        return result
+
+    completions.create = create
+    return client
+
+
 FOUNDRY_BASE_URL = os.getenv("FOUNDRY_BASE_URL")
 if FOUNDRY_BASE_URL:
     if entra_configured():
@@ -59,7 +98,7 @@ if FOUNDRY_BASE_URL:
         raise ValueError("FOUNDRY_API_MODE must be 'responses' or 'chat_completions'")
     set_default_openai_api(_api_mode)
 else:
-    set_default_openai_client(AsyncDatabricksOpenAI())
+    set_default_openai_client(_databricks_client())
     set_default_openai_api("chat_completions")
 set_trace_processors([])  # only use mlflow for trace processing
 mlflow.openai.autolog()
