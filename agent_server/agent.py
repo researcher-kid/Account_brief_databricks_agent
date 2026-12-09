@@ -13,6 +13,7 @@ from agents import Agent, Runner, function_tool, set_default_openai_api, set_def
 from agents.tracing import set_trace_processors
 from databricks.sdk import WorkspaceClient
 from databricks_openai import AsyncDatabricksOpenAI
+from databricks_openai.utils.clients import AsyncDatabricksChat, AsyncDatabricksCompletions
 from openai import AsyncOpenAI
 from databricks_openai.agents import McpServer
 from mlflow.genai.agent_server import invoke, stream
@@ -53,13 +54,9 @@ def _visible_text(content):
     )
 
 
-def _databricks_client() -> AsyncDatabricksOpenAI:
-    client = AsyncDatabricksOpenAI()
-    completions = client.chat.completions
-    original_create = completions.create
-
-    async def create(*args, **kwargs):
-        result = await original_create(*args, **kwargs)
+class _TextOnlyCompletions(AsyncDatabricksCompletions):
+    async def create(self, **kwargs):
+        result = await super().create(**kwargs)
         if kwargs.get("stream"):
 
             async def normalized():
@@ -73,8 +70,19 @@ def _databricks_client() -> AsyncDatabricksOpenAI:
             choice.message.content = _visible_text(choice.message.content)
         return result
 
-    completions.create = create
-    return client
+
+class _TextOnlyDatabricksOpenAI(AsyncDatabricksOpenAI):
+    # AsyncDatabricksOpenAI.chat builds a new Chat object on every access, so the
+    # completions override must live here, not be patched onto an instance.
+    @property
+    def chat(self) -> AsyncDatabricksChat:
+        chat = AsyncDatabricksChat(client=self)
+        chat.completions = _TextOnlyCompletions(client=self)
+        return chat
+
+
+def _databricks_client() -> AsyncDatabricksOpenAI:
+    return _TextOnlyDatabricksOpenAI()
 
 
 FOUNDRY_BASE_URL = os.getenv("FOUNDRY_BASE_URL")
