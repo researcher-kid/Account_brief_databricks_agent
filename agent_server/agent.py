@@ -162,7 +162,7 @@ async def search_accounts(company_name: str) -> str:
                 p for p in (r["BillingCity"], r["BillingState"], r["BillingCountry"]) if p
             )
             or None,
-            "account_owner": "Not available",
+            "account_owner": r.get("Account_Owner") or "Not available",
             "updated": (r["LastModifiedDate"] or "")[:10],
         }
         for r in rows[: data_access.MAX_MATCHES]

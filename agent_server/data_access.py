@@ -93,7 +93,7 @@ def search_accounts(name: str) -> list[dict[str, Any]]:
     rows = run_query(
         f"""
         SELECT Id, Name, Type, Industry, BillingCity, BillingState, BillingCountry,
-               LastModifiedDate
+               LastModifiedDate, Account_Owner
         FROM {ACCOUNT_VIEW}
         WHERE {where}
         ORDER BY Name
