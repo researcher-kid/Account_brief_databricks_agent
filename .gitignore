@@ -224,3 +224,7 @@ sketch
 **/.env
 **/.env.local
 load-test-runs/
+
+# Local reference spreadsheets (not for GitHub)
+Nuclear_PPA_Account_Brief_Column_Mapping.xlsx
+Nuclear_PPA_table_map 1.xlsx

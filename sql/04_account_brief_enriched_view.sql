@@ -1,326 +1,274 @@
--- Enriched account view for the Account Brief agent.
+-- Account Brief view, built ENTIRELY from gold_mdsales_dev (schemas: feature, model, ds_intermediate).
 -- Replaces bronze_mdsales_dev.salescoach.account_brief_test_view (same name, so ACCOUNT_VIEW and the
--- existing grants keep working; no agent code change needed).
+-- existing grants keep working; no env/config change). Mapping: Nuclear_PPA_Account_Brief_Column_Mapping.xlsx
 --
--- Contract with agent_server/data_access.py:
---   * search_accounts() needs: Id, Name, Type, Industry, BillingCity, BillingState, BillingCountry, LastModifiedDate
---   * get_account() runs SELECT * ... WHERE Id = :id LIMIT 1, so the view MUST stay ONE ROW PER ACCOUNT.
---     One-to-many data (team, contacts, opportunities, contracts, service locations, cases) is therefore
---     rolled up into counts/sums plus a JSON string of the top N rows.
---   * Null/empty columns are dropped before the model sees the row, so sparse columns cost nothing.
+-- Contract with agent_server/data_access.py (do not rename):
+--   * search_accounts() needs: Id, Name, Type, Industry, BillingCity, BillingState, BillingCountry,
+--     LastModifiedDate, Account_Owner
+--   * get_account() runs SELECT * ... WHERE Id = :id LIMIT 1 -> the view MUST stay ONE ROW PER ACCOUNT.
+--     One-to-many data is rolled up into JSON strings.
+--   * Null/empty columns are dropped before the model sees the row.
 --
--- Run as a user who can CREATE VIEW in bronze_mdsales_dev.salescoach and SELECT on every source table
--- below (the view runs with its owner's rights; the app principal needs SELECT on the view only).
--- Source tables are in retail_ingest_v2_dev.bronze_salesforce (see salesforceMetaFrom_... .xlsx).
---
--- NOT in this catalog (cannot be fixed by the view): Task/Event (activity history, next meeting),
--- external news, and Nuclear PPA archetype / sustainability commitments. See notes at the bottom.
+-- Key decisions
+--   * Id = CustomerConstellationID (the key shared by every gold table). The Salesforce Account Id, if the
+--     bridge column holds it, is exposed as CRM_Account_Id (issue I-02: verify).
+--   * Account universe = feature.crosssellcustomer (customers with a Constellation record, I-03).
+--   * Type and LastModifiedDate have no approved gold source -> NULL (I-04). The agent tolerates NULL.
+--   * Contacts, account team, cases, Salesforce contracts: no gold source (I-07) -> not in this view.
+--   * Run as a user who can CREATE VIEW in bronze_mdsales_dev.salescoach and SELECT on
+--     gold_mdsales_dev.{feature,model,ds_intermediate}. The app principal needs SELECT on the view only.
+--   * Nuclear PPA filter is a case-insensitive match; confirm exact spelling with SELECT DISTINCT (I-06).
+--   * Catalog name is hardcoded; change gold_mdsales_dev for test/prod (I-13).
 
 CREATE OR REPLACE VIEW bronze_mdsales_dev.salescoach.account_brief_test_view AS
 WITH
--- ---- Account team: who owns / supports the account -------------------------------------------------
-team AS (
-  SELECT tm.AccountId,
-         to_json(slice(collect_list(named_struct(
-           'name', u.Name, 'role', tm.TeamMemberRole, 'title', u.Title,
-           'region', tm.Region__c, 'sales_group', tm.Sales_Group__c,
-           'primary_power', tm.Primary_Power__c, 'primary_gas', tm.Primary_Gas__c,
-           'relationship_manager', tm.Relationship_Manager__c)), 1, 10)) AS Account_Team_JSON
-  FROM retail_ingest_v2_dev.bronze_salesforce.accountteammember tm
-  LEFT JOIN retail_ingest_v2_dev.bronze_salesforce.user u ON u.Id = tm.UserId
-  WHERE coalesce(tm.IsDeleted, false) = false
-  GROUP BY tm.AccountId
+-- ---- feature.crosssellcustomer: one row per customer (deduped, I-22) ----------------------------------
+xs AS (
+  SELECT * FROM (
+    SELECT c.*,
+           row_number() OVER (PARTITION BY c.CustomerConstellationID
+                              ORDER BY c.CustomerName) AS rn
+    FROM gold_mdsales_dev.feature.crosssellcustomer c
+    WHERE c.CustomerConstellationID IS NOT NULL
+  ) WHERE rn = 1
 ),
--- ---- Key contacts (direct contacts + role from AccountContactRelation) ------------------------------
-contacts_ranked AS (
-  SELECT c.AccountId, c.Name, c.Title, c.Department, c.Email, c.Phone, c.LastActivityDate,
-         r.Roles, r.Primary__c AS IsPrimary,
-         row_number() OVER (PARTITION BY c.AccountId
-                            ORDER BY coalesce(r.Primary__c, false) DESC, c.LastModifiedDate DESC) AS rn
-  FROM retail_ingest_v2_dev.bronze_salesforce.contact c
-  LEFT JOIN retail_ingest_v2_dev.bronze_salesforce.accountcontactrelation r
-         ON r.ContactId = c.Id AND r.AccountId = c.AccountId AND coalesce(r.IsDeleted, false) = false
-  WHERE coalesce(c.IsDeleted, false) = false
+-- Signals folded into JSON; only entries that have summary text are kept (flag alone is not evidence, I-09)
+xs_json AS (
+  SELECT CustomerConstellationID,
+    to_json(filter(array(
+      named_struct('signal','Company acquisitions',        'summary',CompanyAcquisitionsSummary,        'source',CompanyAcquisitionsSource),
+      named_struct('signal','Facility changes',            'summary',FacilityChangesSummary,            'source',FacilityChangesSource),
+      named_struct('signal','Federal policy/regulatory',   'summary',FederalPolicyRegulatoryChangesSummary,'source',FederalPolicyRegulatoryChangesSource),
+      named_struct('signal','State policy/regulatory',     'summary',StatePolicyRegulatoryChangesSummary,'source',StatePolicyRegulatoryChangesSource),
+      named_struct('signal','Local policy/regulatory',     'summary',LocalPolicyRegulatoryChangesSummary,'source',LocalPolicyRegulatoryChangesSource),
+      named_struct('signal','Energy price changes',        'summary',EnergyPriceChangesSummary,         'source',EnergyPriceChangesSource),
+      named_struct('signal','Executive leadership changes','summary',ChangesInExecutiveLeadershipSummary,'source',ChangesInExecutiveLeadershipSource),
+      named_struct('signal','Sustainability changes',      'summary',SustainabilityChangesSummary,      'source',SustainabilityChangesSource),
+      named_struct('signal','Sustainability priorities',   'summary',ChangesInSustainabilityPriotiesSummary,'source',ChangesInSustainabilityPriotiesSource),
+      named_struct('signal','Permit filings',              'summary',PermitsFilingChangesSummary,       'source',PermitsFilingChangesSource),
+      named_struct('signal','Efficiency/carbon projects',  'summary',EfficiencyCarbonReductionProjectsSummary,'source',EfficiencyCarbonReductionProjectsSource)
+    ), x -> x.summary IS NOT NULL AND trim(x.summary) <> '')) AS Trigger_Signals_JSON,
+    to_json(filter(array(
+      named_struct('topic','Recent news',      'summary',RecentNewsSummary,     'source',RecentNewsSource),
+      named_struct('topic','Press releases',   'summary',PressReleasesSummary,  'source',PressReleasesSource),
+      named_struct('topic','Partnerships',     'summary',PartnershipsSummary,   'source',PartnershipsSource),
+      named_struct('topic','Announced hires',  'summary',AnnouncedHiresSummary, 'source',AnnouncedHiresSource),
+      named_struct('topic','New power license','summary',NewPowerLicenseSummary,'source',NewPowerLicenseSource),
+      named_struct('topic','Supply chain',     'summary',SupplyChainInfoSummary,'source',SupplyChainInfoSource),
+      named_struct('topic','Overview',         'summary',SummaryOverviewSummary,'source',SummaryOverviewSource)
+    ), x -> x.summary IS NOT NULL AND trim(x.summary) <> '')) AS Recent_News_JSON,
+    to_json(filter(array(
+      named_struct('risk','Regulatory violations',  'summary',RegulatoryViolationsSummary,'source',RegulatoryViolationsSource),
+      named_struct('risk','Company divestitures',   'summary',CompanyDivestituresSummary, 'source',CompanyDivestituresSource),
+      named_struct('risk','Environmental disasters','summary',EnvironmentalDisastersSummary,'source',EnvironmentalDisastersSource),
+      named_struct('risk','Competitor goals',       'summary',CompetitorGoalsSummary,     'source',CompetitorGoalsSource),
+      named_struct('risk','Emissions regulations',  'summary',EmissionsRegulationsSummary,'source',EmissionsRegulationsSource),
+      named_struct('risk','Ownership changes',      'summary',OwnershipChanagesSummary,   'source',OwnershipChanagesSource)
+    ), x -> x.summary IS NOT NULL AND trim(x.summary) <> '')) AS Account_Risks_JSON,
+    to_json(filter(array(
+      named_struct('item','Hourly matching commitment','summary',HourlyMatchingCommitmentsSummary,'source',HourlyMatchingCommitmentsSource),
+      named_struct('item','CSO agenda',                'summary',CSOAgendaSummary,                'source',CSOAgendaSource)
+    ), x -> x.summary IS NOT NULL AND trim(x.summary) <> '')) AS Sustainability_Commitments_JSON
+  FROM xs
 ),
-contacts AS (
-  SELECT AccountId,
-         count(*) AS Contact_Count,
-         to_json(collect_list(named_struct(
-           'name', Name, 'title', Title, 'department', Department, 'email', Email,
-           'phone', Phone, 'roles', Roles, 'primary', IsPrimary,
-           'last_activity', LastActivityDate)) FILTER (WHERE rn <= 10)) AS Key_Contacts_JSON
-  FROM contacts_ranked
-  GROUP BY AccountId
+-- ---- model.crosssellreporting: Nuclear PPA score + archetype, ONE row per customer (I-05) --------------
+ppa AS (
+  SELECT * FROM (
+    SELECT r.*,
+           row_number() OVER (PARTITION BY r.CustomerConstellationId
+                              ORDER BY r.GlobalScore DESC NULLS LAST) AS rn
+    FROM gold_mdsales_dev.model.crosssellreporting r
+    WHERE lower(r.OpportunityName) LIKE '%nuclear%ppa%'
+  ) WHERE rn = 1
 ),
--- ---- Opportunities: pipeline, anchoring opportunity, other BDMs -------------------------------------
-opp AS (
-  SELECT o.*,
-         row_number() OVER (PARTITION BY o.AccountId
-                            ORDER BY coalesce(o.IsClosed, false) ASC, o.Amount DESC NULLS LAST,
-                                     o.LastModifiedDate DESC) AS rn_anchor,
-         row_number() OVER (PARTITION BY o.AccountId ORDER BY o.LastModifiedDate DESC) AS rn_recent
-  FROM retail_ingest_v2_dev.bronze_salesforce.opportunity o
-  WHERE coalesce(o.IsDeleted, false) = false
+-- ---- model.crosssellheuristicsreporting: why the account scored as it did -----------------------------
+heur AS (
+  SELECT * FROM (
+    SELECT h.*,
+           row_number() OVER (PARTITION BY h.CustomerConstellationID
+                              ORDER BY h.HeuristicScore DESC NULLS LAST) AS rn
+    FROM gold_mdsales_dev.model.crosssellheuristicsreporting h
+    WHERE lower(h.ApplicableCrossSellSolution) LIKE '%nuclear%ppa%'
+  ) WHERE rn = 1
 ),
-opps AS (
-  SELECT AccountId,
-         count(*)                                              AS Opportunity_Count,
-         count_if(coalesce(IsClosed, false) = false)           AS Open_Opportunity_Count,
-         count_if(coalesce(IsWon, false))                      AS Won_Opportunity_Count,
-         sum(CASE WHEN coalesce(IsClosed, false) = false THEN Amount END) AS Open_Pipeline_Amount,
-         max(LastActivityDate)                                 AS Last_Opportunity_Activity_Date,
-         array_join(array_distinct(filter(collect_list(coalesce(Owner_Name__c, DealBDM__c)), x -> x IS NOT NULL)), '; ')
-                                                               AS Opportunity_BDMs,
-         array_join(array_distinct(filter(collect_list(X2nd_BDM_Name__c), x -> x IS NOT NULL)), '; ')
-                                                               AS Opportunity_2nd_BDMs,
-         to_json(collect_list(named_struct(
-           'name', Name, 'stage', StageName, 'type', Opportunity_Type__c, 'commodity', Commodity__c,
-           'product', coalesce(ProductName__c, Product__c), 'amount', Amount,
-           'annual_volume_mwh', coalesce(Annualized_Usage__c, BDM_Est_Annual_Volume__c),
-           'term', coalesce(Projected_Term__c, Term__c), 'close_date', CloseDate,
-           'is_closed', IsClosed, 'is_won', IsWon, 'next_step', NextStep,
-           'competitors', Competitors__c, 'reason', Reason__c, 'green_energy', Green_Energy__c,
-           'bdm', coalesce(Owner_Name__c, DealBDM__c), 'second_bdm', X2nd_BDM_Name__c,
-           'last_activity', LastActivityDate, 'last_modified', LastModifiedDate))
-           FILTER (WHERE rn_recent <= 10))                     AS Recent_Opportunities_JSON,
-         to_json(first(named_struct(
-           'name', Name, 'stage', StageName, 'commodity', Commodity__c, 'amount', Amount,
-           'term', coalesce(Projected_Term__c, Term__c), 'close_date', CloseDate,
-           'next_step', NextStep, 'bdm', coalesce(Owner_Name__c, DealBDM__c),
-           'description', Description)) FILTER (WHERE rn_anchor = 1)) AS Anchoring_Opportunity_JSON
-  FROM opp
-  GROUP BY AccountId
-),
--- ---- Service locations: load, geography, ISO/utility (market presence) -----------------------------
-sl AS (
-  SELECT s.Account__c AS AccountId,
-         count(*)                                                    AS Service_Location_Count,
-         sum(try_cast(s.Annual_Usage__c AS DOUBLE))                  AS SL_Annual_Usage_Sum,
-         sum(try_cast(s.Peak_Demand__c AS DOUBLE))                   AS SL_Peak_Demand_Sum,
-         array_join(array_distinct(filter(collect_list(s.State_SLA__c), x -> x IS NOT NULL)), ', ')
-                                                                     AS SL_States,
-         array_join(array_distinct(filter(collect_list(ut.ISO__c), x -> x IS NOT NULL)), ', ')
-                                                                     AS SL_ISOs,
-         array_join(array_distinct(filter(collect_list(ut.Utility_Name__c), x -> x IS NOT NULL)), '; ')
-                                                                     AS SL_Utilities,
-         max(s.Genesis_Power_Flow_End__c)                            AS SL_Latest_Power_Flow_End
-  FROM retail_ingest_v2_dev.bronze_salesforce.service_location__c s
-  LEFT JOIN retail_ingest_v2_dev.bronze_salesforce.utility__c ut ON ut.Id = s.Utility__c
-  WHERE coalesce(s.IsDeleted, false) = false
-  GROUP BY s.Account__c
-),
--- ---- Contracts: existing relationship / renewal timing ----------------------------------------------
-ctr AS (
-  SELECT c.AccountId,
-         count(*)                                          AS Contract_Count,
-         count_if(c.StatusCode = 'Activated')              AS Active_Contract_Count,
-         max(c.EndDate)                                    AS Latest_Contract_End_Date,
-         array_join(array_distinct(filter(collect_list(c.Commodity__c), x -> x IS NOT NULL)), ', ')
-                                                           AS Contract_Commodities,
+-- ---- model.crosssellwhynow: up to 4 prioritised reasons ------------------------------------------------
+whynow AS (
+  SELECT CustomerConstellationID,
          to_json(slice(array_sort(collect_list(named_struct(
-           'end_date', c.EndDate, 'status', c.Status, 'commodity', c.Commodity__c, 'product', c.Product__c,
-           'iso', c.ISO__c, 'legal_entity', c.Legal_Entity__c, 'start', c.StartDate,
-           'evergreen', c.Evergreen__c)), (a, b) -> CASE WHEN a.end_date > b.end_date THEN -1 WHEN a.end_date < b.end_date THEN 1 ELSE 0 END), 1, 5))
-                                                           AS Contracts_JSON
-  FROM retail_ingest_v2_dev.bronze_salesforce.contract c
-  WHERE coalesce(c.IsDeleted, false) = false
-  GROUP BY c.AccountId
+           'ord', ReasoningOrder, 'category', ReasoningCategory, 'highlight', ReasoningHighlight,
+           'description', ReasoningDescription, 'sources', ReasoningSources, 'source_links', ReasoningSourceLinks)),
+           (a, b) -> CASE WHEN a.ord < b.ord THEN -1 WHEN a.ord > b.ord THEN 1 ELSE 0 END), 1, 4))
+           AS Why_Now_JSON
+  FROM gold_mdsales_dev.model.crosssellwhynow
+  WHERE lower(OpportunityName) LIKE '%nuclear%ppa%'
+  GROUP BY CustomerConstellationID
 ),
--- ---- Cases: technical-sales / support signals -------------------------------------------------------
-cs AS (
-  SELECT k.AccountId,
-         count(*)                                           AS Case_Count,
-         count_if(coalesce(k.IsClosed, false) = false)      AS Open_Case_Count,
-         max(k.CreatedDate)                                 AS Latest_Case_Date,
+-- ---- model.crosssellinsights: supporting insights -------------------------------------------------------
+ins AS (
+  SELECT CustomerConstellationID,
          to_json(slice(array_sort(collect_list(named_struct(
-           'created_at', k.CreatedDate, 'type', k.Type, 'subject', k.Subject, 'status', k.Status,
-           'category', k.Case_Category__c)), (a, b) -> CASE WHEN a.created_at > b.created_at THEN -1 WHEN a.created_at < b.created_at THEN 1 ELSE 0 END), 1, 5))
-                                                            AS Recent_Cases_JSON
-  FROM retail_ingest_v2_dev.bronze_salesforce.`case` k
-  WHERE coalesce(k.IsDeleted, false) = false
-  GROUP BY k.AccountId
+           'ord', `order`, 'tag', tag, 'highlight', highlight, 'description', description,
+           'insight', insight, 'sources', sources, 'titles', titles)),
+           (a, b) -> CASE WHEN a.ord < b.ord THEN -1 WHEN a.ord > b.ord THEN 1 ELSE 0 END), 1, 6))
+           AS Insights_JSON
+  FROM gold_mdsales_dev.model.crosssellinsights
+  WHERE lower(SolutionName) LIKE '%nuclear%ppa%'
+  GROUP BY CustomerConstellationID
+),
+-- ---- feature.crosssellcustomerproduct: products already held --------------------------------------------
+prod AS (
+  SELECT CustomerConstellationID,
+         array_join(array_distinct(filter(collect_list(Product), x -> x IS NOT NULL)), '; ') AS Products_Held
+  FROM gold_mdsales_dev.feature.crosssellcustomerproduct
+  GROUP BY CustomerConstellationID
+),
+-- ---- ds_intermediate.renewal_crosssell_prep: contract timing (earliest estimated end) -------------------
+ren AS (
+  SELECT * FROM (
+    SELECT p.*,
+           row_number() OVER (PARTITION BY p.OpportunityCustomerConstellationID
+                              ORDER BY p.EstimatedContractEndDate ASC NULLS LAST) AS rn
+    FROM gold_mdsales_dev.ds_intermediate.renewal_crosssell_prep p
+  ) WHERE rn = 1
 )
 SELECT
-  -- ===== Required by search_accounts() (do not rename) =====
-  a.Id                      AS Id,
-  a.Name                    AS Name,
-  a.Type                    AS Type,
-  a.Industry                AS Industry,
-  a.BillingCity             AS BillingCity,
-  a.BillingState            AS BillingState,
-  a.BillingCountry          AS BillingCountry,
-  a.LastModifiedDate        AS LastModifiedDate,
+  -- ===== Required by search_accounts() / agent (do not rename) =====
+  xs.CustomerConstellationID                 AS Id,
+  xs.CustomerName                            AS Name,
+  CAST(NULL AS STRING)                       AS Type,                 -- no approved gold source
+  xs.Industry                                AS Industry,
+  xs.HeadquartersCity                        AS BillingCity,
+  xs.HeadquartersStateOrProvinceCode         AS BillingState,
+  xs.HeadquartersCountryCode                 AS BillingCountry,
+  CAST(NULL AS STRING)                       AS LastModifiedDate,     -- no record-date column (I-04)
+  xs.PrimaryBDM                              AS Account_Owner,
 
-  -- ===== Identity / corporate structure =====
-  a.Account_Business_Name__c            AS Company_Name,
-  a.Parent_Company_Business_Name__c     AS Parent_Company,
-  a.Domestic_Ultimate_Business_Name__c  AS Domestic_Parent,
-  a.Global_Ultimate_Business_Name__c    AS Global_Parent,
-  a.Contract_Legal_Name__c              AS Contract_Legal_Name,
-  a.DBA_Name__c                         AS DBA_Name,
-  a.TradeStyle__c                       AS TradeStyle,
-  a.DUNS_Number__c                      AS DUNS_Number,
-  a.ParentId                            AS ParentId,
-  a.Hierarchy_Level__c                  AS Hierarchy_Level,
-  a.RecordTypeName__c                   AS Record_Type,
-  a.National_Account__c                 AS National_Account,
-  a.isGovAgg__c                         AS Is_Gov_Agg,
-  a.Website                             AS Website,
-  a.TickerSymbol                        AS Ticker_Symbol,
-  a.Ownership                           AS Ownership,
-  a.Description                         AS Description,
+  -- ===== Header / account snapshot =====
+  xs.CustomerCRMID                           AS CRM_Account_Id,       -- Salesforce bridge, UNVERIFIED (I-02)
+  xs.SICCode                                 AS SIC_Code,
+  xs.SICDescription                          AS SIC_Description,
+  concat_ws(', ', xs.HeadquartersStreetAddress, xs.HeadquartersCity, xs.HeadquartersStateOrProvinceCode,
+            xs.HeadquartersPostalCode, xs.HeadquartersCountryCode) AS Headquarters,
+  xs.LeadSegment                             AS Lead_Segment,
+  xs.BDMID                                   AS BDM_Id,
+  xs.ChannelPartner                          AS Channel_Partner,
 
-  -- ===== Status / relationship =====
-  a.Account_Status__c                   AS Account_Status,
-  a.Status__c                           AS Status,
-  a.Sales_Status__c                     AS Sales_Status,
-  a.Customer_Disposition__c             AS Customer_Disposition,
-  a.Operating_Status_Description__c     AS Operating_Status,
-  a.Relationship_Quality__c             AS Relationship_Quality,
-  a.Service_Level__c                    AS Service_Level,
-  a.Genesis_Customer__c                 AS Genesis_Customer,
-  a.Primary_Channel_Partner__c          AS Primary_Channel_Partner,
-  a.Channel_Partner_Type__c             AS Channel_Partner_Type,
-  a.Program__c                          AS Program,
-  a.Commodity__c                        AS Commodity,
-  a.LastActivityDate                    AS Last_Activity_Date,
+  -- ===== Nuclear PPA fit: market (arrays flattened, I-16) =====
+  nullif(array_join(xs.ISO_s, ', '), '')       AS ISOs,
+  xs.ISO                                     AS ISO_Primary,
+  nullif(array_join(xs.State_s, ', '), '')     AS States,
+  nullif(array_join(xs.LDC_s, ', '), '')       AS LDCs,
+  nullif(array_join(xs.LDCName_s, '; '), '') AS LDC_Names,
+  nullif(array_join(xs.Region_s, ', '), '')   AS Regions,
+  xs.TotalNumberOfStates                     AS Total_Number_Of_States,
 
-  -- ===== Segment / industry / size =====
-  a.Sales_Segment__c                    AS Sales_Segment,
-  a.Account_Type__c                     AS Account_Type_Detail,
-  a.Tier__c                             AS Tier,
-  a.Naics_Code__c                       AS NAICS_Code,
-  a.Naics_Desc__c                       AS NAICS_Description,
-  a.Sic                                 AS SIC_Code,
-  a.SicDesc                             AS SIC_Description,
-  a.NumberOfEmployees                   AS Employees,
-  a.AnnualRevenue                       AS Annual_Revenue,
-  a.Year_Started__c                     AS Year_Started,
-  a.Years_in_Business__c                AS Years_in_Business,
-  a.Business_Focus__c                   AS Business_Focus,
-  a.Initiatives__c                      AS Initiatives,
-  a.Key_Account_Plan_URL__c             AS Key_Account_Plan_URL,
+  -- ===== Nuclear PPA fit: load (compare with >100,000 MWh/yr; units unconfirmed, I-12) =====
+  xs.PowerAnnualVolume                       AS Power_Annual_Volume,
+  xs.TotalLocations                          AS Total_Locations,
+  xs.NumberOfServiceLocations                AS Service_Locations,
+  xs.NumberOfActiveServiceLocations          AS Active_Service_Locations,
+  xs.NumberOfInactiveServiceLocations        AS Inactive_Service_Locations,
+  xs.TotalServices                           AS Total_Services,
+  xs.TotalSquareFootage                      AS Total_Square_Footage,
+  xs.AverageFacilityAge                      AS Average_Facility_Age,
 
-  -- ===== Market / geography =====
-  a.Region__c                           AS Region,
-  a.Service_State__c                    AS Service_State,
-  a.Contract_City__c                    AS Contract_City,
-  a.Contract_State__c                   AS Contract_State,
-  a.Contract_Country__c                 AS Contract_Country,
+  -- ===== Nuclear PPA fit: sustainability (flags cast to INT, type drift I-15) =====
+  CAST(xs.hasEmissionsFreeEnergyCommitment AS INT) AS Has_Emissions_Free_Commitment,
+  CAST(xs.hasRenewableEnergyCommitment AS INT)     AS Has_Renewable_Commitment,
+  CAST(xs.IsMemberOfTheRE100 AS INT)               AS Is_RE100_Member,
+  xs.RE100TargetYear                         AS RE100_Target_Year,
+  xs.RE100InterimTargets                     AS RE100_Interim_Targets,
+  CAST(xs.IsSBTIGoalPresent AS INT)          AS Is_SBTi_Goal_Present,
+  xs.NearTermStatus                          AS SBTi_Near_Term_Status,
+  xs.NearTermTargetClassification            AS SBTi_Near_Term_Classification,
+  xs.FullTargetLanguage                      AS Full_Target_Language,
+  CAST(xs.IsCDPAListMember AS INT)           AS Is_CDP_A_List,
+  CAST(xs.IsCDPSupplyChainMember AS INT)     AS Is_CDP_Supply_Chain,
+  CAST(xs.IsScope1Reported AS INT)           AS Is_Scope1_Reported,
+  CAST(xs.IsScope2Reported AS INT)           AS Is_Scope2_Reported,
+  CAST(xs.IsScope3Reported AS INT)           AS Is_Scope3_Reported,
+  CAST(xs.IsCarbonReported AS INT)           AS Is_Carbon_Reported,
+  xs.DECGHGDisclosure                        AS GHG_Disclosure,
+  xs.ThirdPartyEmissionReporting             AS Third_Party_Emission_Reporting,
+  xs.ADR2024Progress                         AS ADR_2024_Progress,
+  CAST(xs.HasCarbonFreeSignatoriesData AS INT) AS Has_Carbon_Free_Signatories_Data,
+  nullif(xs_json.Sustainability_Commitments_JSON, '[]') AS Sustainability_Commitments_JSON,
 
-  -- ===== Load / usage (Nuclear PPA threshold: >100,000 MWh/yr or ~10 MW ATC) =====
-  a.Annual_Usage_Power__c               AS Annual_Usage_Power,
-  a.Annual_Usage_All_MWH__c             AS Annual_Usage_All_MWh,
-  a.Total_Annual_Volume_MWH__c          AS Total_Annual_Volume_MWh,
-  a.Annual_On_Peak_Usage__c             AS Annual_On_Peak_Usage,
-  a.Annual_Off_Peak_Usage__c            AS Annual_Off_Peak_Usage,
-  a.Peak_Demand__c                      AS Peak_Demand,
-  a.Of_Service_Locations__c             AS Service_Locations_On_Account,
-  a.yoy_growth_Annual_load__c           AS YoY_Annual_Load_Growth,
+  -- ===== Nuclear PPA fit: credit indicator (model-derived, NOT an ICR, I-08) =====
+  xs.CreditScore                             AS Credit_Indicator_Score,
+  xs.CreditWorthiness                        AS Credit_Worthiness_Flag,
+  xs.CreditWorthinessSummary                 AS Credit_Worthiness_Summary,
+  xs.CreditWorthinessSource                  AS Credit_Worthiness_Source,
+  xs.FinanancialConstraintsReported          AS Financial_Constraints_Flag,
+  xs.FinanancialConstraintsReportedSummary   AS Financial_Constraints_Summary,
+  xs.FinanancialConstraintsReportedSource    AS Financial_Constraints_Source,
 
-  -- ===== Credit / commercial readiness =====
-  a.ICR__c                              AS ICR,
-  a.last_updated_icr_c                  AS ICR_Last_Updated,
-  a.Credit_Limit__c                     AS Credit_Limit,
-  a.Credit_Used__c                      AS Credit_Used,
-  a.Credit_Available__c                 AS Credit_Available,
-  a.Approved_Exposure__c                AS Approved_Exposure,
-  a.Decision__c                         AS Credit_Decision,
-  a.Decision_Date__c                    AS Credit_Decision_Date,
-  a.Decision_Reason__c                  AS Credit_Decision_Reason,
-  a.Next_Credit_Review_Date__c          AS Next_Credit_Review_Date,
-  a.Credit_Risk_Status__c               AS Credit_Risk_Status,
-  a.RiskStatus__c                       AS Risk_Status,
-  a.Past_Due_Status__c                  AS Past_Due_Status,
-  a.Payment_Terms__c                    AS Payment_Terms,
-  a.Payment_Method__c                   AS Payment_Method,
-  a.Billing_Type__c                     AS Billing_Type,
-  a.Hedging__c                          AS Hedging,
-  a.Hedging_Percent__c                  AS Hedging_Percent,
-  a.Hedging_End_Date__c                 AS Hedging_End_Date,
+  -- ===== Why now / recent news / risks / products =====
+  nullif(xs_json.Trigger_Signals_JSON, '[]') AS Trigger_Signals_JSON,
+  nullif(xs_json.Recent_News_JSON, '[]') AS Recent_News_JSON,
+  nullif(xs_json.Account_Risks_JSON, '[]') AS Account_Risks_JSON,
+  prod.Products_Held,
 
-  -- ===== Engagement / health signals =====
-  a.Engagement_score__c                 AS Engagement_Score,
-  a.Engagement_Health_Indicator_Color__c AS Engagement_Health,
-  a.Churn_score__c                      AS Churn_Score,
-  a.Churn_Risk_Indicator_Color__c       AS Churn_Risk,
-  a.Account_Alert_Status__c             AS Account_Alert_Status,
-  a.qualtrics__Net_Promoter_Score__c    AS NPS,
-  a.Customer_CSAT__c                    AS CSAT,
-  a.Last_Survey_Date__c                 AS Last_Survey_Date,
+  -- ===== Opportunity score / rating + archetype (System-Inferred; scores shift per refresh, I-11) =====
+  ppa.Score                                  AS PPA_Score,
+  ppa.GlobalScore                            AS PPA_Global_Score,
+  ppa.RankingInfo                            AS PPA_Ranking_Info,
+  ppa.TGM                                    AS PPA_TGM,
+  ppa.NuclearPPATerm                         AS PPA_Term,
+  ppa.NuclearPPATermTGM                      AS PPA_Term_TGM,
+  ppa.Archetype                              AS PPA_Archetype,
+  ppa.ArchetypeReasoning                     AS PPA_Archetype_Reasoning,
+  ppa.SFOpportunityId                        AS PPA_SF_Opportunity_Id,
+  ppa.TypeId                                 AS PPA_Type_Id,
+  ppa.OpportunityName                        AS PPA_Opportunity_Name,
+  ppa.Commodity                              AS PPA_Commodity,
+  ppa.ReasoningSummary                       AS PPA_Reasoning_Summary,
+  ppa.ReasoningHighlight                     AS PPA_Reasoning_Highlight,
+  ppa.Owner                                  AS PPA_Owner,
+  ppa.OwnerId                                AS PPA_Owner_Id,
+  heur.HeuristicScore                        AS PPA_Heuristic_Score,
+  heur.ApplicabilityPercentage               AS PPA_Applicability_Pct,
+  CAST(heur.SolutionApplicabilityScores AS STRING)       AS PPA_Solution_Applicability_Scores,
+  heur.EnrichmentCriteriaMetCount            AS PPA_Criteria_Met_Count,
+  heur.EnrichmentCriteriaTotalCount          AS PPA_Criteria_Total_Count,
+  CAST(heur.EnrichmentCriteriaMetDescriptions AS STRING) AS PPA_Criteria_Met_Descriptions,
+  CAST(heur.EnhancementCriteria AS STRING)   AS PPA_Enhancement_Criteria,
+  heur.HeuristicsSummary                     AS PPA_Heuristics_Summary,
+  heur.Usage                                 AS PPA_Sizing_Usage,
+  heur.UsageField                            AS PPA_Sizing_Usage_Field,
+  heur.Rate                                  AS PPA_Sizing_Rate,
+  heur.OpportunityValue                      AS PPA_Opportunity_Value,
+  heur.RegulatedState                        AS PPA_Regulated_State,
+  heur.PowerUsageComed                       AS PPA_Power_Usage_ComEd,
+  heur.PowerUsageAmeren                      AS PPA_Power_Usage_Ameren,
+  array_join(heur.CurrentSolutionsPurchased, '; ') AS PPA_Current_Solutions_Purchased,
+  heur.ExistingPowerOffering                 AS PPA_Existing_Power_Offering,
+  whynow.Why_Now_JSON                        AS PPA_Why_Now_JSON,
+  ins.Insights_JSON                          AS PPA_Insights_JSON,
 
-  -- ===== Account owner (OwnerId -> User) =====
-  uo.Name                               AS Account_Owner,
-  uo.Title                              AS Account_Owner_Title,
-  a.Reporting_Manager__c                AS Reporting_Manager,
-  a.Designated_Owner__c                 AS Designated_Owner,
+  -- ===== Contract timing (renewal prep) =====
+  ren.EstimatedContractEndDate               AS Renewal_Estimated_Contract_End,
+  ren.OpportunityBDM                         AS Renewal_Opportunity_BDM,
+  ren.AnnualMWH                              AS Renewal_Annual_MWh,
+  ren.ForecastedAnnualConsumption            AS Renewal_Forecasted_Consumption,
+  ren.LikelyToRenewElectricity               AS Renewal_Likely_To_Renew_Electricity,
+  ren.LeadTimeToRenewal                      AS Renewal_Lead_Time
 
-  -- ===== D&B Connect company profile (public/private, size, revenue, activities) =====
-  dnb.DNBConnect__PrimName__c               AS DNB_Primary_Name,
-  dnb.activities_Descr__c                   AS DNB_Business_Activities,
-  dnb.controlOwnershipType_Descr__c         AS DNB_Ownership_Type,
-  dnb.bizEntityType_Descr__c                AS DNB_Entity_Type,
-  dnb.dunsCntrStat_opeRtngStatus_Descr__c   AS DNB_Operating_Status,
-  dnb.DU_numOfEmpl_value__c                 AS DNB_Domestic_Ultimate_Employees,
-  dnb.GU_numOfEmpl_value__c                 AS DNB_Global_Ultimate_Employees,
-  dnb.Fins_yearlyRevenue_value__c           AS DNB_Revenue,
-  dnb.Fins_yearlyRevenue_curr__c            AS DNB_Revenue_Currency,
-  dnb.GU_Fins_yearlyRevenue_value__c        AS DNB_Global_Ultimate_Revenue,
-  dnb.IndustCodes_Descr_NAICS_priority1__c  AS DNB_NAICS_Description,
-  dnb.incorporatedDt__c                     AS DNB_Incorporated_Date,
-  dnb.fiscal_year_end__c                    AS DNB_Fiscal_Year_End,
-
-  -- ===== Related-object roll-ups (counts / sums / top-N JSON) =====
-  team.Account_Team_JSON,
-  contacts.Contact_Count,
-  contacts.Key_Contacts_JSON,
-  opps.Opportunity_Count,
-  opps.Open_Opportunity_Count,
-  opps.Won_Opportunity_Count,
-  opps.Open_Pipeline_Amount,
-  opps.Last_Opportunity_Activity_Date,
-  opps.Opportunity_BDMs,
-  opps.Opportunity_2nd_BDMs,
-  opps.Anchoring_Opportunity_JSON,
-  opps.Recent_Opportunities_JSON,
-  sl.Service_Location_Count,
-  sl.SL_Annual_Usage_Sum,
-  sl.SL_Peak_Demand_Sum,
-  sl.SL_States,
-  sl.SL_ISOs,
-  sl.SL_Utilities,
-  sl.SL_Latest_Power_Flow_End,
-  ctr.Contract_Count,
-  ctr.Active_Contract_Count,
-  ctr.Latest_Contract_End_Date,
-  ctr.Contract_Commodities,
-  ctr.Contracts_JSON,
-  cs.Case_Count,
-  cs.Open_Case_Count,
-  cs.Latest_Case_Date,
-  cs.Recent_Cases_JSON
-
-FROM retail_ingest_v2_dev.bronze_salesforce.account a
-LEFT JOIN retail_ingest_v2_dev.bronze_salesforce.user uo ON uo.Id = a.OwnerId
-LEFT JOIN retail_ingest_v2_dev.bronze_salesforce.dnbconnect__d_b_connect_company_profile__c dnb
-       ON dnb.Id = a.DNBConnect__D_B_Connect_Company_Profile__c
-LEFT JOIN team     ON team.AccountId     = a.Id
-LEFT JOIN contacts ON contacts.AccountId = a.Id
-LEFT JOIN opps     ON opps.AccountId     = a.Id
-LEFT JOIN sl       ON sl.AccountId       = a.Id
-LEFT JOIN ctr      ON ctr.AccountId      = a.Id
-LEFT JOIN cs       ON cs.AccountId       = a.Id
-WHERE coalesce(a.IsDeleted, false) = false
-  AND a.Account_Business_Name__c IS NOT NULL;   -- kept from the original view; drop to search all accounts
+FROM xs
+LEFT JOIN xs_json ON xs_json.CustomerConstellationID = xs.CustomerConstellationID
+LEFT JOIN ppa     ON ppa.CustomerConstellationId     = xs.CustomerConstellationID
+LEFT JOIN heur    ON heur.CustomerConstellationID    = xs.CustomerConstellationID
+LEFT JOIN whynow  ON whynow.CustomerConstellationID  = xs.CustomerConstellationID
+LEFT JOIN ins     ON ins.CustomerConstellationID     = xs.CustomerConstellationID
+LEFT JOIN prod    ON prod.CustomerConstellationID    = xs.CustomerConstellationID
+LEFT JOIN ren     ON ren.OpportunityCustomerConstellationID = xs.CustomerConstellationID;
 
 -- Notes
--- 1. Run time: the roll-ups scan opportunity (324 cols), contact, case, contract. If SELECT * ... WHERE Id
---    is slow (agent timeout ~30s+), materialise this as a table/MV refreshed nightly instead of a view,
---    or filter each CTE by Id via the agent. Test: SELECT * FROM <view> WHERE Id = '<an id>';
--- 2. If a column errors with UNRESOLVED_COLUMN, the source differs from the metadata export; delete that
---    line. vw_account / vw_opportunity (curated views in the same schema) may expose the same fields
---    under cleaner names; the export lists them too.
--- 3. Still unavailable after this view (no source in the catalog):
---      next meeting / recent activities (no Task or Event table), external news and signals,
---      sustainability commitment (only Green_Energy__c on opportunities), strategic archetype.
---    Handle these with a web-search tool, a new ingest of Task/Event, or by leaving them "Not available".
+-- 1. Smoke test: SELECT Id, Name, PPA_Score, PPA_Archetype FROM bronze_mdsales_dev.salescoach.account_brief_test_view LIMIT 20;
+--    One-row-per-account check: SELECT Id, COUNT(*) FROM <view> GROUP BY Id HAVING COUNT(*) > 1;
+-- 2. UNRESOLVED_COLUMN on a line means the table differs from the metadata export (e.g. the join key spelling
+--    in crosssellinsights / crosssellwhynow): fix or delete that line.
+-- 3. Unavailable from gold (no approved source): contacts/stakeholders (I-07), account team, cases, record
+--    dates for citations (I-04), next meeting/activity history. The agent should say "Not available".
+-- 4. Searching by name now hits feature.crosssellcustomer only: accounts with no Constellation customer
+--    record will not be found (I-03).
